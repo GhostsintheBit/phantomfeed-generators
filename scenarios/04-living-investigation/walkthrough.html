@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Walkthrough — The Living Investigation — Phantom Feed</title>
+  <link rel="stylesheet" href="/platform/styles/core.css" />
+</head>
+<body>
+  <header class="site-header">
+    <a href="/" class="brand"><span class="brand-mark">◯</span><span class="brand-name">Ghost in the Bit</span></a>
+    <nav class="site-nav-inline" id="site-nav-inline"></nav>
+  </header>
+
+  <main class="article">
+    <header class="article-header">
+      <h1 class="article-title">Walkthrough — Scenario 04</h1>
+      <div class="article-meta">
+        <span class="difficulty-pill" data-level="hard">hard</span>
+        <span class="category-pill">scraping</span>
+        <span>Spoilers ahead</span>
+      </div>
+    </header>
+
+    <blockquote>
+      This is the full reconstruction. If you have not done the investigation
+      yourself yet, stop here and open the
+      <a href="/platform/console.html?scenario=04-living-investigation">console</a>.
+      This scenario is the longest in the platform and the reasoning is the
+      whole point.
+    </blockquote>
+
+    <h2>Step 1 — Daily volume tells you something is happening</h2>
+    <pre><code>SELECT
+  CAST((julianday(timestamp) - julianday('2026-04-01')) AS INTEGER) AS day,
+  COUNT(*) AS hits
+FROM access_logs
+WHERE uri LIKE '%/api/v1/profiles/%'
+GROUP BY day
+ORDER BY day</code></pre>
+    <p>
+      Background hits to the target endpoint run roughly 200-300 per day for the
+      full window. Total target-endpoint hits start at ~1,700 on day 0 (the bulk
+      of which is the day-0 attacker traffic), climb through the 2,000s and
+      3,000s, peak at ~3,700 on days 9-12 (attacker peak), collapse to ~400 on
+      day 13 (a defense shut them out), then climb again. The shape itself is
+      telling — multiple peaks and valleys mean multiple cycles of pressure and
+      response.
+    </p>
+
+    <h2>Step 2 — Daily response-code distribution</h2>
+    <p>This is the most important query in the whole investigation:</p>
+    <pre><code>SELECT
+  CAST((julianday(timestamp) - julianday('2026-04-01')) AS INTEGER) AS day,
+  responseCode, COUNT(*) AS hits
+FROM access_logs
+WHERE uri LIKE '%/api/v1/profiles/%'
+GROUP BY day, responseCode
+ORDER BY day, responseCode</code></pre>
+    <p>Read the results down the timeline:</p>
+    <ul>
+      <li><strong>Day 0:</strong> Almost all 200s. Normal-looking.</li>
+      <li><strong>Day 1-2:</strong> 429s appear and dominate. ~880/day. <em>Per-IP rate limit deployed on day 1.</em></li>
+      <li><strong>Day 3-5:</strong> 429s vanish. 200s back at higher volume. <em>Attacker pivoted to distribute the load.</em></li>
+      <li><strong>Day 6-8:</strong> 403s explode. 200s for the attacker traffic drop to zero. <em>Day 6 looks like the defense was deployed mid-day (199 vs 1800 next day). JA4 block.</em></li>
+      <li><strong>Day 9-12:</strong> 200s back, higher than ever. <em>Attacker bypassed the JA4 block.</em></li>
+      <li><strong>Day 13-16:</strong> 403s come back. <em>New defense — likely cookie-related since JA4 is already covered.</em></li>
+      <li><strong>Day 17-20:</strong> 200s back. <em>Another bypass.</em></li>
+      <li><strong>Day 21-24:</strong> 401s and 403s both appear. <em>This looks like account suspensions (401) plus a CAPTCHA-style block on something (403).</em></li>
+      <li><strong>Day 25-29:</strong> 200s reappear but at low volume.</li>
+    </ul>
+    <p>
+      That's eight phase transitions visible in one query. We now know
+      <em>when</em> each defense fired. Next: figure out <em>what</em>.
+    </p>
+
+    <h2>Step 3 — What changed about the attacker each phase</h2>
+
+    <h3>Phase 1 → 2: rate limit defeated by proxies</h3>
+    <pre><code>SELECT
+  CAST((julianday(timestamp) - julianday('2026-04-01')) AS INTEGER) AS day,
+  COUNT(DISTINCT IP) AS unique_ips,
+  COUNT(DISTINCT ASN) AS unique_asns
+FROM access_logs
+WHERE uri LIKE '%/api/v1/profiles/%'
+  AND responseCode IN (200, 429)
+  AND requestCookieNames = ''
+GROUP BY day
+ORDER BY day
+LIMIT 8</code></pre>
+    <p>
+      Days 0-2: one IP, one ASN. Day 3+: hundreds of IPs across four ASNs. Pull
+      the ASN list and you will recognize the four largest commercial
+      residential-proxy providers — the attacker bought time on residential-proxy
+      infrastructure.
+    </p>
+
+    <h3>Phase 2 → 3: JA4 block</h3>
+    <pre><code>SELECT
+  CAST((julianday(timestamp) - julianday('2026-04-01')) AS INTEGER) AS day,
+  ja4, COUNT(*) AS hits, MIN(responseCode), MAX(responseCode)
+FROM access_logs
+WHERE uri LIKE '%/api/v1/profiles/%' AND requestCookieNames = ''
+GROUP BY day, ja4
+ORDER BY day</code></pre>
+    <p>
+      Days 0-8: JA4 starts with <code>t12d460900</code> (python-requests). Days
+      6-8: same JA4, all 403s. On day 8 the new JA4
+      <code>t13d1516h2_8daaf6152771_b186095e22b6</code> shows up briefly. Day 9+:
+      that new JA4 dominates and the python-requests JA4 disappears entirely.
+      Look up the new JA4: it's the standard Chrome 124 on Windows fingerprint.
+      That's curl-impersonate.
+    </p>
+
+    <h3>Phase 4 → 5: cookie-presence required</h3>
+    <pre><code>SELECT
+  CAST((julianday(timestamp) - julianday('2026-04-01')) AS INTEGER) AS day,
+  requestCookieNames, COUNT(*) AS hits, MAX(responseCode), MIN(responseCode)
+FROM access_logs
+WHERE uri LIKE '%/api/v1/profiles/%'
+GROUP BY day, requestCookieNames
+ORDER BY day</code></pre>
+    <p>
+      Days 9-12: empty cookies, 200s. Days 13-16: empty cookies, 403s. The
+      defense literally blocks cookieless requests. Day 17: a new cookie value
+      <code>csrftoken,session_id</code> appears and produces 200s.
+    </p>
+
+    <h3>Phase 5 → 6: account registration bypass</h3>
+    <pre><code>SELECT
+  CAST((julianday(timestamp) - julianday('2026-04-01')) AS INTEGER) AS day,
+  responseCode, COUNT(*) AS hits
+FROM access_logs
+WHERE uri LIKE '%/accounts/register'
+GROUP BY day, responseCode
+ORDER BY day</code></pre>
+    <p>
+      Days 16-20: <code>201 Created</code> responses on the register endpoint
+      ramp from 1 to 1,201 then taper. The attacker created ~2,000 fake
+      accounts. Those accounts now show up as logged-in users hitting the
+      target endpoint with cookies — bypassing the cookie defense.
+    </p>
+    <p>
+      The fake accounts are easy to spot once you look: their cookie set is
+      always exactly <code>csrftoken,session_id</code>, missing the <code>_fbp</code>
+      and <code>ab_test_bucket</code> cookies that real browser sessions
+      always have.
+    </p>
+
+    <h3>Phase 6 → 7: account suspension + CAPTCHA</h3>
+    <pre><code>SELECT
+  CAST((julianday(timestamp) - julianday('2026-04-01')) AS INTEGER) AS day,
+  responseCode, COUNT(*) AS hits
+FROM access_logs
+WHERE userID LIKE 'user_9%'
+GROUP BY day, responseCode
+ORDER BY day</code></pre>
+    <p>
+      Days 17-20: lots of 200s on the fake accounts. Day 21: 401s appear at
+      meaningful volume (121) alongside a sharply reduced 200 count (34). Day
+      22: 401s dominate at 1,800. That's the behavioral-analytics suspension
+      of the fake accounts.
+    </p>
+    <p>Meanwhile registration is blocked:</p>
+    <pre><code>SELECT
+  CAST((julianday(timestamp) - julianday('2026-04-01')) AS INTEGER) AS day,
+  responseCode, COUNT(*)
+FROM access_logs
+WHERE uri LIKE '%/accounts/register' AND responseCode = 403
+GROUP BY day ORDER BY day</code></pre>
+    <p>
+      Day 21-24: 403s on the register endpoint. The CAPTCHA challenge fires.
+    </p>
+
+    <h3>Phase 7 → 8: CAPTCHA-solver service</h3>
+    <p>
+      Day 25+: the 201s come back on the register endpoint, but at low
+      volume — 30, 40, 60, 80 per day. The attacker is paying a captcha-solving
+      service, which is slow and expensive but works.
+    </p>
+    <p>
+      Look at the resulting traffic against the target endpoint:
+    </p>
+    <pre><code>SELECT
+  CAST((julianday(timestamp) - julianday('2026-04-01')) AS INTEGER) AS day,
+  COUNT(*) AS hits
+FROM access_logs
+WHERE uri LIKE '%/api/v1/profiles/%'
+  AND userID LIKE 'user_95%'
+GROUP BY day ORDER BY day</code></pre>
+    <p>
+      Days 25-29: 881, 346, 493, 688, 885 hits per day (uneven because the attacker
+      is throttled by their captcha-solver throughput). Average is about 660 hits
+      per day. That is less than 20% of the day 9-12 peak (which sat around 3,650/day).
+      The defense has not stopped them, but it has substantially raised the cost.
+    </p>
+
+    <h2>The reconstructed timeline</h2>
+    <ol>
+      <li>
+        <strong>Days 0-2: Naïve scrape.</strong> Single datacenter IP
+        on AS14061 (a small commercial cloud provider), python-requests, no cookies, sequential
+        enumeration. Per-IP rate limit deployed on day 1, kicks in by 400
+        requests in.
+      </li>
+      <li>
+        <strong>Days 3-5: Proxy pivot.</strong> Attacker buys time on
+        residential-proxy services. ~400 IPs across 4 known proxy ASNs.
+        Same python-requests tooling — JA4 unchanged. Per-IP rate limit
+        is now useless.
+      </li>
+      <li>
+        <strong>Days 6-8: JA4 block.</strong> Defenders deploy a JA4
+        fingerprint block targeting python-requests. Day 6: 199 attempts,
+        all 403. Day 7-8: attacker keeps trying but is shut out. Regroups.
+      </li>
+      <li>
+        <strong>Days 9-12: curl-impersonate.</strong> Attacker switches to
+        curl-impersonate-chrome — same JA4 as real Chrome 124. Volume ramps
+        to a campaign peak of ~3,650 requests/day. Defense blind because
+        legitimate users share that JA4.
+      </li>
+      <li>
+        <strong>Days 13-16: Cookie required.</strong> Defenders deploy a
+        cookie-presence requirement on the target endpoint. Attacker's
+        cookieless traffic now returns 403. Day 13 shows just 200 attempts
+        (the defense deployed mid-day, cutting most of the day's run short).
+        Days 14-15 the attacker keeps trying at ~2,400/day, all 403s. By day
+        16 they have tapered to 700 attempts while they figure out a path
+        around the cookie requirement.
+      </li>
+      <li>
+        <strong>Days 17-20: Account registration bypass.</strong> Attacker
+        registers ~2,000 fake accounts (day 18 spike of 1,200 registrations).
+        Logs them in and walks the endpoint again, this time with cookies.
+        Bypass complete. Volume back to 3,300/day. New signal — the cookie
+        set is uniform and anomalous (<code>csrftoken,session_id</code>
+        missing the <code>_fbp</code> and <code>ab_test_bucket</code>
+        cookies real browsers always have).
+      </li>
+      <li>
+        <strong>Days 21-24: Account suspension + CAPTCHA.</strong>
+        Behavioral analytics suspends the fake accounts (401s spike to
+        1,800/day on day 22). Account-registration endpoint gets a CAPTCHA
+        challenge (403s on register, peak 800/day). Total attacker volume
+        drops to a few hundred/day.
+      </li>
+      <li>
+        <strong>Days 25-29: CAPTCHA-solver service.</strong> Attacker
+        outsources CAPTCHA solving — a real economic adaptation. New
+        registrations resume at 30-80/day (much slower than the 1,200/day
+        peak). Endpoint walks at 350-900/day, roughly 10-30% of peak.
+        Attacker is still active but their throughput is gated by
+        CAPTCHA-solver throughput and cost.
+      </li>
+    </ol>
+
+    <h2>Strategic conclusions</h2>
+
+    <h3>Which defenses were most disruptive?</h3>
+    <p>
+      Measured by time-from-deployment to bypass:
+    </p>
+    <ul>
+      <li><strong>Per-IP rate limit (day 1):</strong> bypassed within ~24 hours by buying proxies. Lowest disruption — the bypass already exists for commodity-rate.</li>
+      <li><strong>JA4 block (day 6):</strong> bypassed in ~48-72 hours by switching to curl-impersonate. Mid disruption — the attacker had to adopt new tooling.</li>
+      <li><strong>Cookie required (day 13):</strong> bypassed in ~4 days by registering accounts. Mid-high disruption — the attacker had to build a registration pipeline.</li>
+      <li><strong>Account suspension + CAPTCHA (day 21):</strong> bypassed within ~3-4 days by adopting a CAPTCHA-solver service, but the bypass is much more expensive (cents per account, slow throughput). <strong>Highest disruption</strong> — by the end of the window the attacker's throughput is 10-30% of peak. The economics actually shifted.</li>
+    </ul>
+
+    <h3>What would have been most effective if deployed on day 1?</h3>
+    <p>
+      Counter-intuitively: <strong>cookie + ASN-reputation + behavioral
+      anomaly</strong> all together. The CAPTCHA wall is great but only
+      effective once it's gating the bypass for the previous defense.
+      Deployed on day 1, the attacker simply wouldn't have hit the cookie
+      defense yet. The right composite is:
+    </p>
+    <ul>
+      <li>Require cookies on the target endpoint from day 1.</li>
+      <li>For requests from known residential-proxy ASNs, increase the cookie requirement to include a session-state token that browsers naturally have but scraped sessions don't.</li>
+      <li>Apply behavioral analytics (cookie-set entropy, account-creation cadence) from day 1 — not as a reactive measure.</li>
+    </ul>
+    <p>
+      Each individual defense in this scenario was beaten in days. The
+      <em>composition</em> is what slows attackers, and the lesson is
+      worth more than any single signal.
+    </p>
+
+    <h2>What this scenario was designed to teach</h2>
+    <ul>
+      <li><strong>Detection is an arms race.</strong> No defense holds forever. The right metric is how long it costs the attacker to bypass, not whether it works.</li>
+      <li><strong>Timeline reconstruction is its own skill.</strong> The data shape of "what happened" lives in the daily distribution of every metric. Bucket by day for everything.</li>
+      <li><strong>Response codes are stories.</strong> 429 → 403 → 401 each tell you what the defense was trying to do, in order.</li>
+      <li><strong>Defensive cost-shifting matters more than catching every request.</strong> By day 30 the attacker is still active but pays a CAPTCHA-solver and gets 10% of peak. That is a win, even though they weren't fully stopped.</li>
+      <li><strong>Composition beats reaction.</strong> Stacked defenses deployed proactively force attackers to solve multiple problems at once. Single defenses deployed reactively just slow them by a few days each.</li>
+    </ul>
+
+    <p style="margin-top: 40px;">
+      <a class="primary-btn" href="/platform/console.html?scenario=04-living-investigation">Open the console</a>
+      <a class="ghost-btn" href="/scenarios/04-living-investigation/instructions.html">Back to instructions</a>
+    </p>
+  </main>
+
+  <footer class="site-footer">
+    <p><span id="footer-year"></span> · Ghost in the Bit</p>
+  </footer>
+  <script type="module">
+    import { renderSiteNav } from "/platform/lib/site-nav.js";
+    renderSiteNav(document.getElementById("site-nav-inline"));
+    document.getElementById("footer-year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>

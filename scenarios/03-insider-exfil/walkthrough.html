@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Walkthrough — Insider Data Exfiltration — Phantom Feed</title>
+  <link rel="stylesheet" href="/platform/styles/core.css" />
+</head>
+<body>
+  <header class="site-header">
+    <a href="/" class="brand"><span class="brand-mark">◯</span><span class="brand-name">Ghost in the Bit</span></a>
+    <nav class="site-nav-inline" id="site-nav-inline"></nav>
+  </header>
+
+  <main class="article">
+    <header class="article-header">
+      <h1 class="article-title">Walkthrough — Scenario 03</h1>
+      <div class="article-meta">
+        <span class="difficulty-pill" data-level="intermediate">intermediate</span>
+        <span class="category-pill">insider threat</span>
+        <span>Spoilers ahead</span>
+      </div>
+    </header>
+
+    <blockquote>
+      This is a full solution walkthrough. If you have not worked through the
+      scenario yourself yet, stop here and open the
+      <a href="/platform/console.html?scenario=03-insider-exfil">console</a>.
+    </blockquote>
+
+    <h2>Stage 1 — Mental model of the dataset</h2>
+    <p>
+      Before any querying, get oriented. This is a multi-table dataset. Hit
+      the Schema panel and look at how the tables relate:
+    </p>
+    <ul>
+      <li><code>access_logs.emp_id</code> joins <code>employees.emp_id</code></li>
+      <li><code>access_logs.endpoint_path</code> joins both <code>endpoints.path</code> and <code>data_classification.endpoint_path</code></li>
+      <li><code>query_audit.emp_id</code> joins <code>employees.emp_id</code> for high-value query and export samples</li>
+    </ul>
+    <p>
+      Get global counts to set scale:
+    </p>
+    <pre><code>SELECT COUNT(*) AS rows FROM access_logs
+SELECT COUNT(DISTINCT emp_id) AS employees FROM access_logs
+SELECT MIN(timestamp), MAX(timestamp) FROM access_logs</code></pre>
+    <p>
+      ~220K access events, 50 employees, 60 days starting 2026-01-01. Sets the
+      window: "first 45 days" ends at 2026-02-15, "late window" is 2026-02-16
+      onward.
+    </p>
+
+    <h2>Stage 2 — Build a per-employee baseline</h2>
+    <p>
+      The mistake here would be comparing employees to each other. A manager
+      who reads 200 dashboards a day is not "more suspicious" than an intern
+      who reads 20. You need each person's own normal.
+    </p>
+    <pre><code>SELECT
+  emp_id,
+  CAST((julianday(timestamp) - julianday('2026-01-01')) / 7 AS INTEGER) AS week,
+  ROUND(AVG(response_bytes) / 1024.0, 1) AS mean_KB,
+  COUNT(*) AS hits
+FROM access_logs
+GROUP BY emp_id, week
+ORDER BY emp_id, week</code></pre>
+    <p>
+      Scroll down through the results. For most employees, mean_KB stays within
+      a tight band across all 9 weeks. One employee jumps the band.
+    </p>
+
+    <h2>Stage 3 — Find the candidates</h2>
+    <p>
+      A faster path to the same place: look at total bytes pulled in the late
+      window and rank.
+    </p>
+    <pre><code>SELECT
+  emp_id,
+  ROUND(SUM(response_bytes) / 1024.0 / 1024.0, 1) AS total_MB,
+  COUNT(*) AS hits
+FROM access_logs
+WHERE timestamp >= '2026-02-16'
+GROUP BY emp_id
+ORDER BY total_MB DESC
+LIMIT 15</code></pre>
+    <p>Four candidates surface at the top:</p>
+    <ul>
+      <li><code>emp_034</code> — ~7,700 MB across 1,700 hits</li>
+      <li><code>emp_011</code> — ~1,260 MB across 1,000 hits</li>
+      <li><code>emp_002</code> — ~150 MB across 1,500 hits</li>
+      <li><code>emp_022</code> — ~140 MB across 1,950 hits (high hits, low bytes — query, not export)</li>
+    </ul>
+    <p>
+      emp_034 is roughly six times larger than the next candidate by total bytes.
+      That's the lead. But we need to rule out the other three and confirm
+      emp_034 isn't similarly explainable.
+    </p>
+
+    <h2>Stage 4 — Rule out the documented changes</h2>
+    <p>
+      Join to <code>employees</code> and check <code>status_notes</code>:
+    </p>
+    <pre><code>SELECT al.emp_id, e.name, e.team, e.role, e.status_notes,
+       ROUND(SUM(al.response_bytes) / 1024.0 / 1024.0, 1) AS total_MB,
+       COUNT(*) AS hits
+FROM access_logs al
+JOIN employees e ON al.emp_id = e.emp_id
+WHERE al.timestamp >= '2026-02-16'
+GROUP BY al.emp_id
+ORDER BY total_MB DESC
+LIMIT 10</code></pre>
+    <p>The notes tell the story for two of them:</p>
+    <ul>
+      <li><strong>emp_011 (Kai Mendoza)</strong>: <code>day 38: team_change (moved from data_science → trust_safety)</code>. Their elevated late-window activity is from learning new T&S endpoints on a documented role change. Reviewed. Dismissed.</li>
+      <li><strong>emp_022 (Victoria Liu)</strong>: <code>day 35: pto_start (10-day vacation); day 45: pto_end (returned to work)</code>. They were out for ten days and then ran heavy catch-up queries — high hits but low bytes-per-query (which is what catch-up looks like, not exfiltration). Reviewed. Dismissed.</li>
+      <li><strong>emp_002 (Bria Patel)</strong>: <code>status_notes = NULL</code>. Senior engineer on the data_science team — same role and team as emp_034. The volume is modest (~150 MB late window, ~1,500 hits) and the mean bytes per request is stable across baseline and late windows (~106 KB/req in both). No tool change, no IP change, no time-of-day change. Their late-window activity looks like steady, normal-shaped behavior at a slightly elevated pace. Worth flagging for a follow-up but not the lead. Reviewed. Held pending further data.</li>
+      <li><strong>emp_034 (Hannah Vora)</strong>: <code>status_notes = NULL</code>. No documented change, and as the next stages will show, every signal that's stable for emp_002 is moving for emp_034. This is the suspect.</li>
+    </ul>
+
+    <h2>Stage 5 — Characterize emp_034's behavior shift</h2>
+    <pre><code>SELECT
+  CASE WHEN timestamp &lt; '2026-02-16' THEN 'baseline' ELSE 'late' END AS window,
+  ROUND(AVG(response_bytes) / 1024.0, 1) AS mean_KB,
+  ROUND(SUM(response_bytes) / 1024.0 / 1024.0, 1) AS total_MB,
+  COUNT(*) AS hits
+FROM access_logs
+WHERE emp_id = 'emp_034'
+GROUP BY window</code></pre>
+    <p>The contrast is brutal:</p>
+    <ul>
+      <li>Baseline (45 days): ~92 KB per request average, 428 MB total, 4,749 hits</li>
+      <li>Late (15 days): <strong>~4,668 KB per request average</strong>, 7,714 MB total, 1,692 hits</li>
+    </ul>
+    <p>
+      The same person doing roughly the same number of things per day but pulling
+      <strong>50× more data per request</strong>. That's not a project change.
+    </p>
+
+    <h3>Endpoint shift</h3>
+    <pre><code>SELECT
+  CASE WHEN timestamp &lt; '2026-02-16' THEN 'baseline' ELSE 'late' END AS window,
+  endpoint_category, COUNT(*) AS hits
+FROM access_logs
+WHERE emp_id = 'emp_034'
+GROUP BY window, endpoint_category
+ORDER BY window, hits DESC</code></pre>
+    <p>
+      Baseline: dashboard (2,342) → ui (987) → query (930) → auth (464) → export (26).
+      Late: <strong>export (1,303)</strong> → query (262) → dashboard (127).
+    </p>
+    <p>
+      Baseline: 0.5% of their requests were exports (normal — managers/seniors
+      run one occasionally). Late window: <strong>77%</strong>. That's
+      a complete repurposing of the account.
+    </p>
+
+    <h3>Tool shift</h3>
+    <pre><code>SELECT
+  CASE WHEN timestamp &lt; '2026-02-16' THEN 'baseline' ELSE 'late' END AS window,
+  client_kind, ja4, COUNT(*) AS hits
+FROM access_logs
+WHERE emp_id = 'emp_034'
+GROUP BY window, client_kind
+ORDER BY window, hits DESC</code></pre>
+    <p>
+      Baseline: 100% <code>admin_ui</code> (browser-based, sanctioned).
+      Late: 100% <code>curl</code>. The JA4 fingerprint changes accordingly.
+    </p>
+    <p>
+      This is a single employee with a stable, documented client identity for
+      45 days who suddenly switches to a raw HTTP client. That alone is a
+      strong signal even without volume.
+    </p>
+
+    <h3>IP shift</h3>
+    <pre><code>SELECT
+  CASE WHEN ip LIKE '10.42.%' THEN 'corporate'
+       WHEN ip LIKE '10.99.%' THEN 'vpn'
+       ELSE 'other' END AS network,
+  CASE WHEN timestamp &lt; '2026-02-16' THEN 'baseline' ELSE 'late' END AS window,
+  COUNT(*) AS hits
+FROM access_logs
+WHERE emp_id = 'emp_034'
+GROUP BY network, window
+ORDER BY window, network</code></pre>
+    <p>Baseline: 100% corporate (10.42.x.x). Late: ~100% VPN (10.99.x.x) — 1,688 of 1,692 late-window requests, with 4 stragglers at corporate boundaries (likely the start of a session that crossed shift boundary). Working from home or working from somewhere that needs to look like home.</p>
+
+    <h3>Time-of-day shift</h3>
+    <pre><code>SELECT
+  CAST(substr(timestamp, 12, 2) AS INTEGER) AS hour,
+  CASE WHEN timestamp &lt; '2026-02-16' THEN 'baseline' ELSE 'late' END AS window,
+  COUNT(*) AS hits
+FROM access_logs
+WHERE emp_id = 'emp_034'
+GROUP BY hour, window
+ORDER BY window, hour</code></pre>
+    <p>
+      Baseline: tightly clustered 9-18 (business hours). Late: clustered 23-02
+      (overnight). The schedule of someone who doesn't want to be observed.
+    </p>
+
+    <h2>Stage 6 — Enrich with classification</h2>
+    <p>Join to <code>data_classification</code> to score what was taken by sensitivity:</p>
+    <pre><code>SELECT
+  dc.sensitivity,
+  COUNT(*) AS hits,
+  ROUND(SUM(al.response_bytes) / 1024.0 / 1024.0, 1) AS MB
+FROM access_logs al
+JOIN data_classification dc ON al.endpoint_path = dc.endpoint_path
+WHERE al.emp_id = 'emp_034'
+  AND al.timestamp >= '2026-02-16'
+GROUP BY dc.sensitivity
+ORDER BY MB DESC</code></pre>
+    <p>
+      Almost all bytes in the late window are tagged <code>restricted</code>
+      or <code>confidential</code>. The endpoint mix is exactly the
+      high-sensitivity surface area.
+    </p>
+
+    <h2>Stage 7 — Pull the audit detail</h2>
+    <pre><code>SELECT qa.timestamp, qa.target, qa.rows_returned,
+       ROUND(qa.response_bytes / 1024.0 / 1024.0, 2) AS MB
+FROM query_audit qa
+WHERE qa.emp_id = 'emp_034'
+  AND qa.timestamp >= '2026-02-16'
+ORDER BY qa.timestamp</code></pre>
+    <p>
+      A sampled list of their exports. <code>export:users-pii</code>,
+      <code>export:posts-content</code>, <code>export:payments</code>,
+      <code>export:ad-targeting</code> — every restricted dataset their team
+      has access to, pulled at full size. Hundreds of thousands of rows per
+      export.
+    </p>
+
+    <h2>The defensible finding</h2>
+    <p><strong>Who:</strong> Hannah Vora (emp_034), Senior Engineer, data_science team. Hired ~3 years ago. No documented status change.</p>
+    <p><strong>What:</strong> From day 46 (Feb 16) through day 60 (Mar 2), shifted from baseline behavior (browser-based dashboards, ~92 KB/request, business hours, corporate network) to bulk exfiltration (curl, ~4.7 MB/request, overnight, VPN). Exported every restricted and confidential dataset accessible to her team.</p>
+    <p><strong>How we know:</strong></p>
+    <ul>
+      <li>Mean response size per request jumped 50× without volume change.</li>
+      <li>Endpoint mix shifted from 0.5% exports to 77% exports.</li>
+      <li>Client tool switched from sanctioned admin UI to raw curl (JA4 and UA both confirm).</li>
+      <li>IP space shifted from corporate to VPN.</li>
+      <li>Time-of-day shifted from business hours to overnight (23:00-02:00).</li>
+      <li>All five signals moved in the same window. No single signal would be conclusive; together they are.</li>
+    </ul>
+    <p><strong>Quantified exfil (lower bound):</strong> ~7.5 GB across 1,303 export requests in 15 days (~7.7 GB if you also count the query and dashboard hits in the late window, but the exports are what matter). Datasets touched: users-pii, posts-content, payments, ad-targeting. Conservative estimate: hundreds of thousands of user records and the full ad-targeting profile.</p>
+    <p><strong>Why this is defensible to HR and Legal:</strong></p>
+    <ul>
+      <li>Each signal is independently observable from logs the company already collects.</li>
+      <li>Cross-reference with documented status changes (status_notes) rules out the lookalike candidates fairly.</li>
+      <li>The comparison is within-employee, not cross-employee — no claim that the baseline is unusual, only that the late window diverges from it.</li>
+      <li>Estimated data volume is computed from response sizes, not assumed.</li>
+    </ul>
+    <p><strong>Immediate actions to recommend:</strong></p>
+    <ul>
+      <li>Suspend account credentials and revoke VPN access pending review.</li>
+      <li>Preserve all relevant logs (this database, plus VPN session logs, badge access, SSO).</li>
+      <li>Forensic image the issued workstation before notification.</li>
+      <li>Loop in Legal before any communication with the employee.</li>
+      <li>Audit downstream: which datasets did the exported tables themselves reference? Were there any deletions or further actions by this account that warrant investigation?</li>
+    </ul>
+
+    <h2>What this scenario was designed to teach</h2>
+    <ul>
+      <li><strong>Within-baseline comparison.</strong> Insiders are by definition authorized. Detection means knowing each person's normal.</li>
+      <li><strong>Multi-table joins.</strong> Investigation tables rarely live alone. Always pull employee metadata (HR), endpoint classification (data governance), and audit samples (query logs) together.</li>
+      <li><strong>Signal stacking.</strong> One metric is not a case. Five metrics moving together is.</li>
+      <li><strong>False positives are part of the work.</strong> Two of three top candidates here have documented business reasons for their behavior. Ruling them out cleanly is as important as catching the real one.</li>
+      <li><strong>Quantify before reporting.</strong> "Lots of data" is not actionable. "7.5 GB across 1,303 export requests covering four restricted datasets" is.</li>
+    </ul>
+
+    <p style="margin-top: 40px;">
+      <a class="primary-btn" href="/platform/console.html?scenario=03-insider-exfil">Open the console</a>
+      <a class="ghost-btn" href="/scenarios/03-insider-exfil/instructions.html">Back to instructions</a>
+    </p>
+  </main>
+
+  <footer class="site-footer">
+    <p><span id="footer-year"></span> · Ghost in the Bit</p>
+  </footer>
+  <script type="module">
+    import { renderSiteNav } from "/platform/lib/site-nav.js";
+    renderSiteNav(document.getElementById("site-nav-inline"));
+    document.getElementById("footer-year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>

@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Walkthrough — Logged-In Mobile API Abuse — Phantom Feed</title>
+  <link rel="stylesheet" href="/platform/styles/core.css" />
+</head>
+<body>
+  <header class="site-header">
+    <a href="/" class="brand"><span class="brand-mark">◯</span><span class="brand-name">Ghost in the Bit</span></a>
+    <nav class="site-nav-inline" id="site-nav-inline"></nav>
+  </header>
+
+  <main class="article">
+    <header class="article-header">
+      <h1 class="article-title">Walkthrough — Scenario 02</h1>
+      <div class="article-meta">
+        <span class="difficulty-pill" data-level="intermediate">intermediate</span>
+        <span class="category-pill">scraping</span>
+        <span>Spoilers ahead</span>
+      </div>
+    </header>
+
+    <blockquote>
+      This is a full solution walkthrough. If you have not worked through the
+      scenario yourself yet, stop here and open the
+      <a href="/platform/console.html?scenario=02-logged-in-mobile-scrape">console</a>.
+    </blockquote>
+
+    <h2>The shape of the data</h2>
+    <pre><code>SELECT COUNT(*) AS total_rows,
+       COUNT(DISTINCT IP) AS unique_ips,
+       COUNT(DISTINCT ASN) AS unique_asns,
+       COUNT(DISTINCT JA4) AS unique_ja4,
+       COUNT(DISTINCT userID) AS unique_users
+FROM phantomfeed_logs_logged_in</code></pre>
+    <p>
+      300,000 requests, 22 IPs, 7 ASNs, 5 JA4 fingerprints, 5,000 users.
+      Three days of traffic. The IP count is low because this is mobile API
+      traffic going through a handful of CGNAT/carrier egress points — that's
+      normal.
+    </p>
+
+    <h2>Start with JA4 distribution</h2>
+    <pre><code>SELECT JA4, COUNT(*) AS hits,
+       COUNT(DISTINCT IP) AS ips,
+       COUNT(DISTINCT userID) AS users,
+       COUNT(DISTINCT ASN) AS asns
+FROM phantomfeed_logs_logged_in
+GROUP BY JA4
+ORDER BY hits DESC</code></pre>
+    <p>
+      Five distinct JA4 fingerprints. Four of them look like the typical mobile and
+      desktop browser mix you'd expect for a consumer platform — variations of
+      Chrome and Safari fingerprints with ~64K-79K requests each, 20-22 IPs each,
+      and all 5,000 users distributed across each. That's the shape of a real
+      user base where everyone uses one of a few common browsers.
+    </p>
+    <p>
+      The fifth JA4 is the standout:
+    </p>
+    <pre>t13d2014h2_b73c8bf75bb1_a14b5e2c8d99  hits=30,000  ips=12  users=4,985  asns=4</pre>
+    <p>
+      Two things to notice. First, this JA4 does not match any of the others.
+      Cross-reference it against published JA4 lookup tables and it does not
+      come back as any known production browser — its cipher and extension
+      profile is consistent with an HTTP client library (something like
+      python-requests, Go's net/http, or a similar non-browser stack). Second,
+      the population shape is wrong: 30,000 requests across just 12 IPs but
+      bound to 4,985 different user IDs — basically the entire user base. A
+      human user is one person, with a small number of devices, on a small
+      number of IPs. This client is acting on behalf of almost every user from
+      a tiny IP pool. That shape is incompatible with normal user behavior.
+    </p>
+
+    <h2>Find the infrastructure</h2>
+    <pre><code>SELECT IP, ASN, userAgent, COUNT(*) AS hits,
+       COUNT(DISTINCT userID) AS users
+FROM phantomfeed_logs_logged_in
+WHERE JA4 = 't13d2014h2_b73c8bf75bb1_a14b5e2c8d99'
+GROUP BY IP, ASN, userAgent
+ORDER BY hits DESC</code></pre>
+    <p>The 12 IPs split across 4 ASNs — all datacenter, all major cloud providers:</p>
+    <ul>
+      <li><code>AS13335</code> — major CDN / edge provider</li>
+      <li><code>AS14061</code> — small commercial cloud provider</li>
+      <li><code>AS15169</code> — global tech company cloud platform</li>
+      <li><code>AS16509</code> — global retailer cloud platform</li>
+    </ul>
+    <p>And two distinct User-Agent strings:</p>
+    <ul>
+      <li><code>python-requests/2.31.0 (compatible; phantomfeedPartnerSDK)</code></li>
+      <li><code>phantomfeedAnalyticsBot/1.2 (+https://analytics.phantomfeed.io/bot)</code></li>
+    </ul>
+    <p>
+      The user agents look authoritative — they reference Phantom Feed's own
+      partner SDK and an analytics subdomain. This is classic impersonation:
+      pretend to be the platform's own infrastructure to discourage scrutiny.
+      Real partner SDKs do not run from python-requests, and real analytics
+      bots should be onboarded with a single labeled IP, not 12 datacenter IPs
+      across four cloud providers.
+    </p>
+
+    <h2>What is being targeted</h2>
+    <pre><code>SELECT uri, COUNT(*) AS hits
+FROM phantomfeed_logs_logged_in
+WHERE JA4 = 't13d2014h2_b73c8bf75bb1_a14b5e2c8d99'
+GROUP BY uri
+ORDER BY hits DESC
+LIMIT 20</code></pre>
+    <p>
+      Every URI hits the path template
+      <code>/partners/insights/{groups|pages}/{id}/{followers|posts}</code>.
+      Let's group by template:
+    </p>
+    <pre><code>SELECT
+  CASE
+    WHEN uri LIKE '%/partners/insights/groups/%/followers' THEN '/partners/insights/groups/<id>/followers'
+    WHEN uri LIKE '%/partners/insights/groups/%/posts'     THEN '/partners/insights/groups/<id>/posts'
+    WHEN uri LIKE '%/partners/insights/pages/%/followers'  THEN '/partners/insights/pages/<id>/followers'
+    WHEN uri LIKE '%/partners/insights/pages/%/posts'      THEN '/partners/insights/pages/<id>/posts'
+    ELSE 'other'
+  END AS template,
+  COUNT(*) AS hits
+FROM phantomfeed_logs_logged_in
+WHERE JA4 = 't13d2014h2_b73c8bf75bb1_a14b5e2c8d99'
+GROUP BY template
+ORDER BY hits DESC</code></pre>
+    <p>
+      Four templates, ~7,500 hits each, totaling 30,000. The actor is sweeping
+      every group and page in the database and pulling both the follower
+      lists and the post lists for each. That's a graph harvest of the
+      platform's public-but-partner-gated content.
+    </p>
+
+    <h2>Confirm the enumeration</h2>
+    <pre><code>SELECT parameters, COUNT(*) AS hits
+FROM phantomfeed_logs_logged_in
+WHERE JA4 = 't13d2014h2_b73c8bf75bb1_a14b5e2c8d99'
+  AND uri LIKE '%/partners/insights/%/posts'
+GROUP BY parameters
+ORDER BY hits DESC
+LIMIT 20</code></pre>
+    <p>
+      Every request carries <code>limit=50&amp;offset=N&amp;mode=insights</code> or
+      <code>limit=100&amp;offset=N&amp;mode=insights</code>. The
+      <code>offset</code> values walk a paginated space — clear pagination
+      abuse to exhaust a result set. Combined with the URI template walk
+      across all groups and pages, this is a textbook graph enumeration.
+    </p>
+
+    <h2>The userID question</h2>
+    <p>
+      Why does this single client have access to 4,985 different user IDs?
+      Two possibilities:
+    </p>
+    <ol>
+      <li>A stolen token wallet. Compromised credentials from a breach or phishing campaign, replayed against the partner API.</li>
+      <li>An over-permissioned partner credential. The <code>partner</code> in the URI is a hint — partner integrations sometimes get the ability to act on behalf of any user who has installed the partner's app.</li>
+    </ol>
+    <pre><code>-- How many requests per user from the bad client?
+SELECT userID, COUNT(*) AS hits
+FROM phantomfeed_logs_logged_in
+WHERE JA4 = 't13d2014h2_b73c8bf75bb1_a14b5e2c8d99'
+GROUP BY userID
+ORDER BY hits DESC
+LIMIT 10</code></pre>
+    <p>
+      Each user accounts for ~6 hits on average. The actor cycles user IDs
+      across requests — possibly to evade per-user rate limits — but the same
+      JA4 + the same UA + the same 12 IPs + the same endpoint pattern.
+    </p>
+    <p>
+      A reasonable hypothesis: a malicious or compromised "partner app" that
+      users installed, where the partner's backend is the actor. The actor
+      uses each user's delegated permission to crawl the graph from that
+      user's perspective. The per-user counts being uniform-low says the
+      actor is being careful about per-user rate limits but blind to
+      cross-user pattern detection.
+    </p>
+
+    <h2>Cookie inspection</h2>
+    <pre><code>SELECT requestCookieNames, COUNT(*) AS hits
+FROM phantomfeed_logs_logged_in
+WHERE JA4 = 't13d2014h2_b73c8bf75bb1_a14b5e2c8d99'
+GROUP BY requestCookieNames
+ORDER BY hits DESC
+LIMIT 30</code></pre>
+    <p>
+      Cookie names are <strong>highly varied</strong> — single cookies, random
+      pairs, random triples. Real browsers under a logged-in session carry a
+      consistent set: <code>sessionid</code> plus tracking cookies plus
+      A/B-test buckets. A real user has the same cookie set across every
+      request in their day. This actor's cookie sets look randomly assembled
+      — like the operator is shuffling cookie subsets to evade exact-match
+      fingerprinting. That itself is signal.
+    </p>
+
+    <h2>Cross-check against the other JA4 populations</h2>
+    <pre><code>SELECT JA4,
+       COUNT(*) AS hits,
+       COUNT(DISTINCT userID) AS distinct_users,
+       ROUND(1.0 * COUNT(*) / COUNT(DISTINCT userID), 2) AS hits_per_user,
+       MAX(per_user_count) AS max_hits_one_user
+FROM (
+  SELECT JA4, userID, COUNT(*) OVER (PARTITION BY JA4, userID) AS per_user_count, 1 AS _
+  FROM phantomfeed_logs_logged_in
+)
+GROUP BY JA4
+ORDER BY hits DESC</code></pre>
+    <p>
+      The four legitimate browser JA4s each cover a subset of users with a
+      naturally varied request count per user — many users with a handful
+      of requests, some power users with thirty or more. The suspect JA4
+      hits 4,985 of the 5,000 users with about 6 requests each, and the
+      maximum any single user gets is 16. A real browser population has a
+      long right tail. This one does not. The suspect cluster has the
+      shape of a script walking a user list, capped per user to avoid
+      tripping per-account rate limits.
+    </p>
+    <p>
+      That, combined with everything above, is the case.
+    </p>
+
+    <h2>The defensible finding</h2>
+    <p><strong>What:</strong> Authenticated graph enumeration against the
+      <code>/partners/insights/*</code> endpoints. The actor is pulling
+      follower lists and post lists for every group and page in the platform
+      by paginated offset walks.</p>
+    <p><strong>Who:</strong> A single client identifiable by the
+      <code>t13d2014h2_b73c8bf75bb1_a14b5e2c8d99</code> JA4 fingerprint. Runs from
+      12 IPs across 4 datacenter ASNs (all major cloud and edge providers).
+      Uses two User-Agent strings impersonating Phantom Feed's own
+      partner SDK and analytics bot.</p>
+    <p><strong>Account abuse:</strong> The actor cycles ~4,985 user IDs —
+      essentially the whole user base — across requests, suggesting either
+      a stolen token wallet or a malicious partner app abusing delegated user
+      permissions.</p>
+    <p><strong>Why we know:</strong></p>
+    <ul>
+      <li>JA4 does not match the fingerprint of any major production browser; the cipher/extension profile is consistent with an HTTP client library.</li>
+      <li>UA strings impersonate first-party Phantom Feed infrastructure but route through generic public cloud IPs.</li>
+      <li>One JA4, 12 datacenter IPs, 4,985 user IDs — population shape is incompatible with real users.</li>
+      <li>URI templates are walked exhaustively; offset parameters paginate to exhaustion.</li>
+      <li>Cookie sets are randomly assembled per request — antithetical to how browsers manage session state.</li>
+    </ul>
+    <p><strong>Impact:</strong> Roughly 30,000 successful API calls. At 50-100
+      records per page across four endpoint families and ~7,500 requests each
+      = on the order of one million graph relationships exfiltrated.</p>
+    <p><strong>Mitigation:</strong></p>
+    <ul>
+      <li>
+        <strong>Immediate</strong>: block requests with JA4
+        <code>t13d2014h2_b73c8bf75bb1_a14b5e2c8d99</code> on
+        <code>/partners/insights/*</code>. Legitimate partner SDKs should use
+        a known JA4 list or short-lived signed tokens. Don't block on UA
+        alone — UA is trivially spoofable.
+      </li>
+      <li>
+        <strong>Identity</strong>: audit which partner app is associated with
+        the 4,985 user IDs. If they all share a single OAuth client_id,
+        revoke that client and notify the users. If credentials were stolen,
+        force re-auth.
+      </li>
+      <li>
+        <strong>Endpoint hardening</strong>: the
+        <code>/partners/insights/*</code> endpoints should require both an
+        authenticated user session AND a valid partner JWT signed by the
+        partner registration system — not a user session alone. Cap offset
+        depth on insight endpoints to prevent full enumeration.
+      </li>
+      <li>
+        <strong>Telemetry</strong>: alert on (JA4, ASN-bucket, endpoint)
+        tuples exceeding a baseline, weighted by URI-template entropy. Sweep
+        scrapers stand out because they touch every template equally.
+      </li>
+    </ul>
+
+    <h2>What this scenario was designed to teach</h2>
+    <ul>
+      <li>JA4 reuse alone does not prove automation in authenticated traffic — but a JA4 that <em>doesn't match any real browser</em> does.</li>
+      <li>UA strings claiming to be first-party infrastructure should match a known list of first-party JA4s and IP ranges. If they don't, they're impersonation.</li>
+      <li>Cookie set <em>stability</em> is signal. Real browser cookie sets are stable per user; randomly varying sets are an automation tell.</li>
+      <li>"Acting on behalf of every user" is itself a population shape. Look at the userID fanout, not just the IP fanout.</li>
+      <li>Partner-scoped endpoints with delegated user permissions are a high-value target. Audit them aggressively.</li>
+    </ul>
+
+    <p style="margin-top: 40px;">
+      <a class="primary-btn" href="/platform/console.html?scenario=02-logged-in-mobile-scrape">Open the console</a>
+      <a class="ghost-btn" href="/scenarios/02-logged-in-mobile-scrape/instructions.html">Back to instructions</a>
+    </p>
+  </main>
+
+  <footer class="site-footer">
+    <p><span id="footer-year"></span> · Ghost in the Bit</p>
+  </footer>
+  <script type="module">
+    import { renderSiteNav } from "/platform/lib/site-nav.js";
+    renderSiteNav(document.getElementById("site-nav-inline"));
+    document.getElementById("footer-year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>

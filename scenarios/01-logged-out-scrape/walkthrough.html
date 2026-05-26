@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Walkthrough — Logged-Out Web Scrape — Phantom Feed</title>
+  <link rel="stylesheet" href="/platform/styles/core.css" />
+</head>
+<body>
+  <header class="site-header">
+    <a href="/" class="brand"><span class="brand-mark">◯</span><span class="brand-name">Ghost in the Bit</span></a>
+    <nav class="site-nav-inline" id="site-nav-inline"></nav>
+  </header>
+
+  <main class="article">
+    <header class="article-header">
+      <h1 class="article-title">Walkthrough — Scenario 01</h1>
+      <div class="article-meta">
+        <span class="difficulty-pill" data-level="beginner">beginner</span>
+        <span class="category-pill">scraping</span>
+        <span>Spoilers ahead</span>
+      </div>
+    </header>
+
+    <blockquote>
+      This is a full solution walkthrough. If you have not worked through the
+      scenario yourself yet, stop here and open the
+      <a href="/platform/console.html?scenario=01-logged-out-scrape">console</a>.
+      The point of these exercises is the reasoning, not the answer.
+    </blockquote>
+
+    <h2>The shape of the data</h2>
+    <p>
+      Before forming a hypothesis, build a mental map of the dataset. Start with
+      simple distributions across the highest-signal columns.
+    </p>
+    <pre><code>SELECT COUNT(*) AS total_rows,
+       COUNT(DISTINCT IP) AS unique_ips,
+       COUNT(DISTINCT ASN) AS unique_asns,
+       COUNT(DISTINCT JA4) AS unique_ja4,
+       MIN(timestamp) AS first_request,
+       MAX(timestamp) AS last_request
+FROM phantomfeed_logs_logged_out</code></pre>
+    <p>
+      About 170,000 requests across a single day, ~8,000 IPs, ~16 ASNs, 6
+      distinct JA4 fingerprints. That ASN and JA4 spread is plausible for a
+      mixed-browser web property.
+    </p>
+
+    <h2>The naïve first move</h2>
+    <p>
+      Most investigators reach for top-talker IPs first. Try it — you'll be misled.
+    </p>
+    <pre><code>SELECT IP, COUNT(*) AS hits
+FROM phantomfeed_logs_logged_out
+GROUP BY IP
+ORDER BY hits DESC
+LIMIT 10</code></pre>
+    <p>
+      The top IP is a single partner integration making ~3,200 requests from a
+      datacenter ASN (a well-known cloud provider). It looks suspicious — high volume,
+      datacenter origin, narrow endpoint set — but it identifies itself with a
+      labeled User-Agent (<code>PhantomFeedPartner/2.4</code>) and partner-specific
+      cookies. This is the <strong>false-positive trap</strong>.
+    </p>
+    <pre><code>SELECT userAgent, requestCookieNames, COUNT(*)
+FROM phantomfeed_logs_logged_out
+WHERE IP = '5198.51.100.10'
+GROUP BY userAgent, requestCookieNames</code></pre>
+    <p>
+      Filter it out and you're left with a long tail. No single IP is doing
+      anything dramatic — which means whoever is interesting is hiding
+      <em>across</em> IPs.
+    </p>
+
+    <h2>Pivot: distribution of cookie state</h2>
+    <p>
+      Browsers persist cookies. Even a logged-out user has third-party tracking
+      cookies (<code>_fbp</code>), A/B test buckets, CSRF tokens. A real browser
+      requesting a logged-out web page almost always sends <em>some</em> cookies.
+      Look at cookie-state distribution:
+    </p>
+    <pre><code>SELECT requestCookieNames, COUNT(*) AS hits, COUNT(DISTINCT IP) AS ips
+FROM phantomfeed_logs_logged_out
+GROUP BY requestCookieNames
+ORDER BY hits DESC</code></pre>
+    <p>
+      Four buckets:
+    </p>
+    <ul>
+      <li><code>_fbp,ab_test_bucket,csrftoken,session_id</code> — ~95K requests, ~5,800 IPs (typical web users)</li>
+      <li><code>_fbp,ab_test_bucket,csrftoken,session_id,lang</code> — ~35K requests, ~1,500 IPs (users with language pref set)</li>
+      <li><code>partner_id,partner_session</code> — ~3,200 requests, 1 IP (the partner — known)</li>
+      <li><strong><code>''</code> (empty)</strong> — ~36K requests, 600 IPs</li>
+    </ul>
+    <p>
+      36,000 requests with <strong>no cookies at all</strong> spread across exactly
+      600 IPs. That's the cluster.
+    </p>
+
+    <h2>Confirm the cluster is uniform</h2>
+    <pre><code>SELECT JA4, userAgent, COUNT(*) AS hits, COUNT(DISTINCT IP) AS ips,
+       COUNT(DISTINCT ASN) AS asns
+FROM phantomfeed_logs_logged_out
+WHERE requestCookieNames = ''
+GROUP BY JA4, userAgent</code></pre>
+    <p>
+      One JA4. One user-agent. 600 IPs. 4 ASNs. That's not "a population of
+      users who happen to have no cookies." That is one client.
+    </p>
+    <p>
+      The user-agent is identical to real Chrome on Windows, and the JA4
+      matches real Chrome's TLS fingerprint exactly. That is curl-impersonate
+      or similar — a TLS-layer impersonation tool. Real browser if you only
+      look at JA4 + UA. Not a real browser when you cross-reference with
+      cookie state.
+    </p>
+
+    <h2>Identify the ASNs</h2>
+    <pre><code>SELECT ASN, COUNT(*) AS hits, COUNT(DISTINCT IP) AS ips
+FROM phantomfeed_logs_logged_out
+WHERE requestCookieNames = ''
+GROUP BY ASN
+ORDER BY hits DESC</code></pre>
+    <p>The four ASNs (all known commercial residential proxy services):</p>
+    <ul>
+      <li><code>AS398823</code> — major residential proxy provider</li>
+      <li><code>AS62041</code> — major residential proxy provider</li>
+      <li><code>AS49544</code> — major residential proxy provider</li>
+      <li><code>AS208861</code> — major residential proxy provider</li>
+    </ul>
+    <p>
+      Four of the largest commercial residential-proxy providers, all paid
+      services that resell residential IPs to whoever pays. Their appearance
+      in any meaningful volume against a logged-out endpoint is itself signal.
+    </p>
+
+    <h2>Identify the target</h2>
+    <pre><code>SELECT uri, COUNT(*) AS hits
+FROM phantomfeed_logs_logged_out
+WHERE requestCookieNames = ''
+GROUP BY uri
+ORDER BY hits DESC
+LIMIT 20</code></pre>
+    <p>
+      Every request hits the template <code>/u/user_&lt;N&gt;</code>. Pull a few
+      example values:
+    </p>
+    <pre><code>SELECT DISTINCT uri
+FROM phantomfeed_logs_logged_out
+WHERE requestCookieNames = ''
+ORDER BY uri
+LIMIT 30</code></pre>
+    <p>
+      Sequential enumeration: <code>user_1</code>, <code>user_2</code>, ...
+      <code>user_36000</code>. This is a public-profile scrape walking IDs
+      1 through 36,000 of the ~50,000-id space (so most of it, in one day).
+    </p>
+
+    <h2>Behavioral confirmation</h2>
+    <pre><code>SELECT
+  COUNT(*) AS hits,
+  COUNT(DISTINCT IP) AS ips,
+  ROUND(1.0 * COUNT(*) / COUNT(DISTINCT IP), 1) AS hits_per_ip,
+  ROUND(AVG(responseContentSize), 0) AS avg_bytes,
+  MIN(responseContentSize) AS min_bytes,
+  MAX(responseContentSize) AS max_bytes
+FROM phantomfeed_logs_logged_out
+WHERE requestCookieNames = ''</code></pre>
+    <p>
+      About 60 requests per IP across 600 IPs — well below any naive per-IP
+      rate limit. Response sizes cluster tight around ~3,800 bytes — same
+      template page every time, classic scraping.
+    </p>
+
+    <h2>The defensible finding</h2>
+    <p><strong>What:</strong> Distributed scrape of public profile pages
+      <code>/u/user_&lt;N&gt;</code> across the full enumerable ID space.</p>
+    <p><strong>Who:</strong> A single client using curl-impersonate (or equivalent)
+      mimicking Chrome 124 on Windows. Routed through ~600 residential proxy
+      egress IPs across 4 known commercial provider ASNs.</p>
+    <p><strong>Why we know:</strong>
+    </p>
+    <ul>
+      <li>One JA4 + UA combination, 600 IPs, 4 ASNs — population uniformity inconsistent with real users.</li>
+      <li>Empty <code>requestCookieNames</code> — real browser users always have third-party trackers and CSRF cookies.</li>
+      <li>Sequential enumeration of <code>user_&lt;N&gt;</code> — programmatic ID walk.</li>
+      <li>Consistent ~3.8KB response sizes — template scraping.</li>
+      <li>Per-IP rates ~60 requests/day — intentionally below per-IP rate limits.</li>
+      <li>All four ASNs are known commercial residential-proxy providers.</li>
+    </ul>
+    <p><strong>Impact:</strong> ~36,000 successful profile retrievals out of
+      50,000 possible. Roughly 70% of the public profile space exfiltrated in one day.</p>
+    <p><strong>Mitigation:</strong></p>
+    <ul>
+      <li>
+        <strong>Don't block on JA4 alone</strong> — this JA4 is also real Chrome traffic.
+        Blocking would lock out legitimate users.
+      </li>
+      <li>
+        <strong>Combined rule</strong>: cookie-less request + ASN on the
+        known-proxy list + accessing <code>/u/user_*</code> → challenge with a
+        JS-rendered interstitial, captcha, or rate-limit by JA4-prefix on this
+        endpoint specifically.
+      </li>
+      <li>
+        <strong>Endpoint hardening</strong>: require an authenticated session,
+        a short-lived signed token from the homepage referer, or move public
+        profiles behind a per-day cap by ASN.
+      </li>
+      <li>
+        <strong>Telemetry</strong>: alert when no-cookie traffic to
+        <code>/u/user_&lt;N&gt;</code> from any single ASN exceeds a baseline.
+      </li>
+    </ul>
+
+    <h2>What this scenario was designed to teach</h2>
+    <ul>
+      <li>Signals lie when used alone. Stack them.</li>
+      <li>JA4 reuse across IPs is necessary but not sufficient — real browsers reuse JA4 too.</li>
+      <li>Cookie state is one of the cheapest, highest-signal columns in HTTP logs.</li>
+      <li>Per-IP rate limits don't stop distributed scrapes. Per-fingerprint and per-ASN limits do.</li>
+      <li>Partners look like scrapers on volume. They identify themselves — make sure you're filtering them out before alerting.</li>
+    </ul>
+
+    <p style="margin-top: 40px;">
+      <a class="primary-btn" href="/platform/console.html?scenario=01-logged-out-scrape">Open the console</a>
+      <a class="ghost-btn" href="/scenarios/01-logged-out-scrape/instructions.html">Back to instructions</a>
+    </p>
+  </main>
+
+  <footer class="site-footer">
+    <p><span id="footer-year"></span> · Ghost in the Bit</p>
+  </footer>
+  <script type="module">
+    import { renderSiteNav } from "/platform/lib/site-nav.js";
+    renderSiteNav(document.getElementById("site-nav-inline"));
+    document.getElementById("footer-year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
